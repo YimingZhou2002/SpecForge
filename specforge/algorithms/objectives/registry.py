@@ -1,7 +1,7 @@
 """Training-only registry; no checkpoint, data-provider or launch registrations."""
 
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from typing import Optional
 
@@ -44,6 +44,8 @@ class TrainingRequirements:
     """Data and execution requirements used by canonical training composition."""
 
     capture_method: str | None = None
+    #: Offline per-anchor fields, starting with the vector of captured anchors.
+    offline_anchor_features: tuple[str, ...] = ()
     explicit_initialization: bool = False
     supports_vocab_mapping: bool = False
     required_batch_size: int | None = None
@@ -121,6 +123,8 @@ class ProtocolRegistration:
     training: TrainingRequirements = TrainingRequirements()
     runtime_name: str | None = None  # Preserve existing data/rendezvous identifiers.
     resolve_requires: Callable | None = None
+    resolve_training: Callable | None = None
+    optional_options: tuple[str, ...] = ()
 
 
 _PROTOCOLS = {}
@@ -139,6 +143,8 @@ def register_protocol(
     training=TrainingRequirements(),
     runtime_name=None,
     resolve_requires=None,
+    resolve_training=None,
+    optional_options=(),
 ):
     """Register an algorithm objective and its training requirements.
 
@@ -152,6 +158,9 @@ def register_protocol(
         default: Whether this becomes the default for the listed architectures.
         training: Data, capture and execution requirements used by composition.
         runtime_name: Stable data/checkpoint identifier, when different from the objective.
+        resolve_training: Optional (objective, requirements) -> requirements callback.
+        optional_options: Keep these options in resolved configs and resume records
+            only when explicitly supplied, including when set to their defaults.
 
     Returns:
         A decorator registering and returning the objective factory unchanged.
@@ -178,6 +187,8 @@ def register_protocol(
             training,
             runtime_name,
             resolve_requires,
+            resolve_training,
+            tuple(optional_options),
         )
         if default:
             _DEFAULTS.update(dict.fromkeys(architectures, name))
@@ -194,10 +205,11 @@ class ResolvedObjective:
     weighting: PositionWeighting
     execution: LossExecution
     losses: LossConfiguration
+    options: dict
     statistics_settings: dict = field(default_factory=dict)
 
     def required_inputs(self, draft_config) -> tuple[str, ...]:
-        """Union protocol inputs with any active MTP conditioning inputs."""
+        """Union resolved protocol inputs with active MTP conditioning inputs."""
         mtp = draft_config.spec_config.mtp_conditioning
         if mtp is None:
             return self.registration.inputs
@@ -300,6 +312,15 @@ def resolve_objective(
     if training is not None:
         options = _training_options(entry.factory, options, training)
     objective = entry.factory(**options)
+    effective_options = {
+        key: value
+        for key, value in asdict(objective).items()
+        if key not in entry.optional_options or key in options
+    }
+    if entry.resolve_training is not None:
+        entry = replace(
+            entry, training=entry.resolve_training(objective, entry.training)
+        )
     if entry.resolve_requires is not None:
         entry = replace(
             entry, requires=entry.requires | entry.resolve_requires(objective)
@@ -338,6 +359,7 @@ def resolve_objective(
         inputs=tuple(
             dict.fromkeys(
                 entry.inputs
+                + entry.training.offline_anchor_features
                 + loss_configuration.inputs
                 + (
                     ("target_last_hidden_states",)
@@ -354,6 +376,7 @@ def resolve_objective(
         position_weighting,
         execution,
         loss_configuration,
+        effective_options,
         statistics_settings=statistics,
     )
 

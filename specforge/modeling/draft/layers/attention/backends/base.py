@@ -24,6 +24,7 @@ class AttentionResult:
 
 class AttentionBackend(ABC):
     _uses_dense_visibility: bool = False
+    supports_history_mix: bool = False
 
     @property
     def sequence_parallel_size(self) -> int:
@@ -168,6 +169,8 @@ class AttentionPreparationScope:
             key_positions=layout.key_positions,
             visibility=visibility,
             active_queries=layout.active_queries,
+            history_prior=layout.history_prior,
+            history_mix=layout.history_mix,
         )
 
     def prepare(
@@ -188,6 +191,8 @@ class AttentionPreparationScope:
         if sliding_window is not None:
             positive_int("sliding_window", sliding_window)
         layout.validate_dimensions(batch_size, num_heads)
+        if layout.history_prior is not None and not backend.supports_history_mix:
+            raise ValueError("history attention mixing requires the eager backend")
         for entry in self._cache:
             if (
                 entry.backend is backend
@@ -195,6 +200,8 @@ class AttentionPreparationScope:
                 and entry.layout.key_positions is layout.key_positions
                 and entry.layout.visibility is layout.visibility
                 and entry.layout.active_queries is layout.active_queries
+                and entry.layout.history_prior is layout.history_prior
+                and entry.layout.history_mix == layout.history_mix
                 and entry.batch_size == batch_size
                 and entry.num_heads == num_heads
                 and entry.is_causal == is_causal

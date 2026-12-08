@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from torch import Tensor
 
 from .attention.backends import PreparedAttention
+from .attention.kv import AttentionKV
 from .attention.masks import AttentionLayout
 
 
@@ -24,6 +25,7 @@ class LayerInputs:
     position_ids: Tensor | None = None
     position_embeddings: tuple[Tensor, Tensor] | None = None
     attention_layout: AttentionLayout | None = None
+    kv_prefix: AttentionKV | None = None
 
     def __post_init__(self):
         if self.attention is not None:
@@ -34,6 +36,8 @@ class LayerInputs:
         if self.attention_layout is not None:
             if not isinstance(self.attention_layout, AttentionLayout):
                 raise TypeError("attention_layout must be AttentionLayout")
+        if self.kv_prefix is not None and not isinstance(self.kv_prefix, AttentionKV):
+            raise TypeError("kv_prefix must be AttentionKV")
 
 
 @dataclass(frozen=True, eq=False)

@@ -140,6 +140,8 @@ class AttentionLayout:
     visibility: Tensor | MaskMod | None = None
     active_queries: Tensor | None = None
     context_blocks: ContextBlocks | None = None
+    history_prior: Tensor | None = None
+    history_mix: float = 0.0
 
     def __post_init__(self):
         q, k = self.query_positions, self.key_positions
@@ -149,6 +151,21 @@ class AttentionLayout:
             raise ValueError("logical positions must be rank-two integer tensors")
         if q.device != k.device:
             raise ValueError("query/key positions must share a device")
+        if not 0 <= self.history_mix <= 1 or (self.history_prior is None) != (
+            self.history_mix == 0
+        ):
+            raise ValueError("a history prior requires a mix weight in (0, 1]")
+        if self.history_prior is not None:
+            prior = self.history_prior
+            if (
+                prior.ndim != 2
+                or prior.shape[1] != k.shape[1] - q.shape[1]
+                or prior.device != k.device
+                or not prior.is_floating_point()
+            ):
+                raise ValueError(
+                    "history prior must align with context-then-block keys"
+                )
         blocks = self.context_blocks
         if blocks is not None:
             if not isinstance(blocks, ContextBlocks):
@@ -218,6 +235,8 @@ class AttentionLayout:
         positive_int("batch_size", batch_size)
         positive_int("num_heads", num_heads)
         tensors = [self.query_positions, self.key_positions]
+        if self.history_prior is not None:
+            tensors.append(self.history_prior)
         if isinstance(self.visibility, Tensor):
             tensors.append(self.visibility)
             if self.visibility.shape[1] not in (1, num_heads):

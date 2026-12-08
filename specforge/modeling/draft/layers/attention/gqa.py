@@ -226,6 +226,24 @@ class GQAAttention(nn.Module):
             query = self._normalize(query, self.q_norm)
         return query, gate
 
+    def project_context_kv(
+        self, context: Tensor, position_embeddings: tuple[Tensor, Tensor] | None
+    ) -> AttentionKV:
+        """Project committed target context for a caller-managed inference cache."""
+        node = self.config
+        shape = (*context.shape[:2], node.num_key_value_heads, node.head_dim)
+        key = self.k_proj(context).view(shape).transpose(1, 2)
+        value = self.v_proj(context).view(shape).transpose(1, 2)
+        if node.qk_norm_position == "before_rope":
+            key = self._normalize(key, self.k_norm)
+        if position_embeddings is not None:
+            key = apply_rotary(
+                key, position_embeddings, interleaved=self.rope.interleaved
+            )
+        if node.qk_norm_position == "after_rope":
+            key = self._normalize(key, self.k_norm)
+        return AttentionKV(key, value)
+
     def project_output(self, output, gate, active_queries):
         """Apply the shared output gate/projection and suppress inactive rows."""
         batch, _, length, _ = output.shape

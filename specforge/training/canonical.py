@@ -212,6 +212,17 @@ def resolve_run(cfg, *, target_config=None):
     if cfg.training.tp_size != 1:
         raise ValueError("canonical objectives require trainer TP size one")
     sp_size = cfg.training.sp_ulysses_size * cfg.training.sp_ring_size
+    capture_keys = requirements.offline_anchor_features
+    if capture_keys:
+        if cfg.mode != "offline":
+            raise ValueError(
+                f"objective {objective!r} requires captured offline anchor features"
+            )
+        if cfg.training.attention_backend not in requirements.attention_backends:
+            raise ValueError(
+                f"captured {objective} anchors require training.attention_backend in "
+                f"{sorted(requirements.attention_backends)}"
+            )
     if sp_size > 1 and (
         not requirements.supports_sequence_parallel
         or cfg.training.attention_backend != "usp"
@@ -228,7 +239,7 @@ def resolve_run(cfg, *, target_config=None):
         )
     refuse_chain_weighting_over_sequence_shards(resolved.weighting, sp_size=sp_size)
     # Retain the established strategy name for data/rendezvous identifiers.
-    options = asdict(resolved.objective)
+    options = resolved.options.copy()
     # Preserve balancing options when enabled or explicitly passed; leave dense defaults clean.
     for name, value in resolved.statistics_settings.items():
         if value or name in cfg.training.objective_options:
@@ -243,13 +254,14 @@ def resolve_run(cfg, *, target_config=None):
         update={"objective": objective, "objective_options": options}
     )
     cfg = cfg.model_copy(update={"draft": encode_config(draft), "training": training})
-    keys = resolved.required_inputs(draft)
+    inputs = resolved.required_inputs(draft)
+    keys = tuple(key for key in inputs if key not in capture_keys)
     min_loss_tokens, loss_mask_filter = resolved.sample_requirements(draft)
     normalizer = "canonical_unshifted_v1"
     storage = OfflineStorageContract(
         format="specforge_hidden_states_v1",
         normalizer=normalizer,
-        required_tensors=frozenset(keys),
+        required_tensors=frozenset(inputs),
     )
     target_repr = "hidden_state" if "target_last_hidden_states" in keys else None
     representations = frozenset({target_repr}) if target_repr else frozenset()
@@ -257,7 +269,7 @@ def resolve_run(cfg, *, target_config=None):
         FeatureContract(
             mode=FeatureMode.OFFLINE,
             modality="text",
-            required_tensors=frozenset(keys),
+            required_tensors=frozenset(inputs),
             optional_tensors=frozenset({"attention_mask"}),
             allowed_target_representations=representations,
             default_target_representation=target_repr,
@@ -279,10 +291,16 @@ def resolve_run(cfg, *, target_config=None):
     offline = OfflineDataProvider(
         modality="text",
         normalizer_id=normalizer,
-        build_reader=partial(canonical_data.build_reader, strategy=family, keys=keys),
+        build_reader=partial(
+            canonical_data.build_reader,
+            strategy=family,
+            keys=keys,
+            capture_keys=capture_keys,
+        ),
         build_normalizer=partial(
             canonical_data.build_normalizer,
             keys=keys,
+            capture_keys=capture_keys,
             loss_mask_filter=loss_mask_filter,
             overlap=(
                 0
@@ -290,7 +308,9 @@ def resolve_run(cfg, *, target_config=None):
                 else getattr(resolved.objective, "ttt_length", 1)
             ),
         ),
-        build_collator=partial(canonical_data.build_collator, keys=keys),
+        build_collator=partial(
+            canonical_data.build_collator, keys=keys, capture_keys=capture_keys
+        ),
         capture_layout=layout,
     )
     streaming = ()
@@ -668,7 +688,7 @@ def build_bundle(cfg, algorithm, topology):
         anchor_sampling=cfg.training.anchor_sampling,
         anchor_seed=cfg.training.seed,
     )
-    options = objective_record(runtime.objective_name, asdict(runtime.objective))
+    options = objective_record(runtime.objective_name, resolved.options)
     if runtime.statistics is not None:
         # Join the resume contract only while balancing is enabled.
         options.update(runtime.statistics.settings)

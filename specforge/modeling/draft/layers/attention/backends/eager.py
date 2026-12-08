@@ -29,6 +29,8 @@ def eager_attention(
     training: bool,
     return_lse: bool = False,
     empty_rows: Tensor | None = None,
+    history_prior: Tensor | None = None,
+    history_mix: float = 0.0,
 ) -> Tensor | tuple[Tensor, Tensor]:
     """Return [batch, query_heads, query_length, value_dim].
 
@@ -79,7 +81,10 @@ def eager_attention(
         raise ValueError("attention_mask must be boolean on the query device")
 
     groups = heads // kv_heads
-    scores = torch.matmul(query, _repeat_kv(key, groups).transpose(-1, -2)) * scale
+    scores = torch.matmul(query, _repeat_kv(key, groups).transpose(-1, -2))
+    if history_prior is not None:
+        scores = scores.float()
+    scores = scores * scale
     scores = scores.masked_fill(~attention_mask, -torch.inf)
     if empty_rows is None:
         empty_rows = ~attention_mask.any(dim=-1, keepdim=True)
@@ -94,7 +99,12 @@ def eager_attention(
     # Avoid NaN softmax/gradients for fully blocked rows. Unmasked numerical
     # overflow remains visible rather than being treated as an empty row.
     scores = scores.masked_fill(empty_rows, 0)
-    weights = F.softmax(scores, dim=-1, dtype=torch.float32).to(query.dtype)
+    weights = F.softmax(scores, dim=-1, dtype=torch.float32)
+    if history_prior is not None:
+        weights = mix_history_weights(
+            weights, attention_mask, history_prior, history_mix
+        )
+    weights = weights.to(query.dtype)
     weights = weights.masked_fill(empty_rows, 0)
     weights = F.dropout(weights, p=dropout_p, training=training)
     output = torch.matmul(weights, _repeat_kv(value, groups))
@@ -106,3 +116,15 @@ def eager_attention(
         )
         return output, lse
     return output
+
+
+def mix_history_weights(weights, visibility, prior, alpha):
+    """Blend only the history distribution while preserving each query's mass."""
+    width = prior.shape[-1]
+    history, block = weights.split((width, weights.shape[-1] - width), dim=-1)
+    prior = prior.float()[:, None, None, :].masked_fill(~visibility[..., :width], 0)
+    total = prior.sum(dim=-1, keepdim=True)
+    mixed = (1 - alpha) * history + alpha * history.sum(dim=-1, keepdim=True) * (
+        prior / total.clamp_min(1e-30)
+    )
+    return torch.cat((torch.where(total > 0, mixed, history), block), dim=-1)

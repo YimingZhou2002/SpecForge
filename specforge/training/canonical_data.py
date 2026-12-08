@@ -3,7 +3,7 @@
 from functools import partial
 
 
-def normalize_sample(raw, *, keys, max_len, loss_mask_filter=None):
+def normalize_sample(raw, *, keys, max_len, loss_mask_filter=None, capture_keys=()):
     import torch
 
     result = {}
@@ -34,6 +34,21 @@ def normalize_sample(raw, *, keys, max_len, loss_mask_filter=None):
         starts = lengths.cumsum(0) - lengths
         result["lengths"] = lengths.minimum(length - starts)[starts < length]
     result["attention_mask"] = torch.ones_like(result["input_ids"], dtype=torch.bool)
+    if capture_keys:
+        anchors = raw[capture_keys[0]]
+        if raw["input_ids"].numel() != length:
+            raise ValueError(
+                "max_length would truncate a sequence with captured anchors"
+            )
+        if anchors.ndim != 1 or anchors.numel() == 0 or anchors.dtype != torch.long:
+            raise ValueError("expected a vector of captured integer anchors")
+        if (anchors < 0).any() or (anchors >= length - 1).any():
+            raise ValueError("captured anchors must have a supervised successor")
+        for key in capture_keys:
+            value = raw[key]
+            if value.ndim < 1 or value.shape[0] != anchors.numel():
+                raise ValueError(f"{key} must align with the captured anchors")
+            result[key] = value
     return result
 
 
@@ -74,6 +89,7 @@ def build_normalizer(
     use_usp_preprocess=False,
     sp_rank=None,
     sp_size=None,
+    capture_keys=(),
     **_options,
 ):
     """The record normalizer; under USP it keeps this rank's sequence shard.
@@ -82,7 +98,11 @@ def build_normalizer(
     sequence-parallel group, from the job's topology; USP needs both.
     """
     normalizer = partial(
-        normalize_sample, keys=keys, max_len=max_len, loss_mask_filter=loss_mask_filter
+        normalize_sample,
+        keys=keys,
+        max_len=max_len,
+        loss_mask_filter=loss_mask_filter,
+        capture_keys=capture_keys,
     )
     if not use_usp_preprocess:
         return normalizer
@@ -97,7 +117,7 @@ def build_normalizer(
     )
 
 
-def collate(features, *, keys, pad_to_length=None):
+def collate(features, *, keys, pad_to_length=None, capture_keys=()):
     import torch
 
     from specforge.algorithms.common.collation import pad_and_concatenate_features
@@ -129,24 +149,33 @@ def collate(features, *, keys, pad_to_length=None):
         if len(features) != 1:
             raise ValueError("packed documents require batch size one")
         result["lengths"] = features[0]["lengths"]
+    for key in capture_keys:
+        result[key] = torch.nn.utils.rnn.pad_sequence(
+            [feature[key] for feature in features],
+            batch_first=True,
+            padding_value=0 if key.endswith("_scores") else -1,
+        )
     return result
 
 
-def build_collator(*, keys):
+def build_collator(*, keys, capture_keys=()):
     from specforge.algorithms.common import batch_shapes
 
     return partial(
-        collate, keys=keys, pad_to_length=batch_shapes.padded_sequence_length
+        collate,
+        keys=keys,
+        pad_to_length=batch_shapes.padded_sequence_length,
+        capture_keys=capture_keys,
     )
 
 
-def build_reader(hidden_states_path, *, strategy, keys, **kwargs):
+def build_reader(hidden_states_path, *, strategy, keys, capture_keys=(), **kwargs):
     from specforge.runtime.data_plane.offline_reader import OfflineManifestReader
 
     return OfflineManifestReader(
         hidden_states_path,
         strategy=strategy,
-        feature_keys=keys,
+        feature_keys=(*keys, *capture_keys),
         feature_aliases={
             "hidden_states": ("aux_hidden_state",),
             "target_last_hidden_states": ("hidden_state",),

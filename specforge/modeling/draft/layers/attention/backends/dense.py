@@ -14,6 +14,8 @@ from .eager import eager_attention
 class DenseMask:
     visibility: Tensor
     empty_rows: Tensor
+    history_prior: Tensor | None = None
+    history_mix: float = 0.0
 
 
 class DenseAttentionBackend(AttentionBackend):
@@ -29,10 +31,15 @@ class DenseAttentionBackend(AttentionBackend):
         )
         visible_rows = mask.any(dim=-1, keepdim=True)
         active = visible_rows.squeeze(-1).any(dim=1).expand(batch_size, -1)
-        return DenseMask(mask, ~visible_rows), active
+        return (
+            DenseMask(mask, ~visible_rows, layout.history_prior, layout.history_mix),
+            active,
+        )
 
 
 class EagerAttentionBackend(DenseAttentionBackend):
+    supports_history_mix = True
+
     def attend(
         self,
         query,
@@ -51,6 +58,8 @@ class EagerAttentionBackend(DenseAttentionBackend):
             value,
             attention_mask=mask.visibility,
             empty_rows=mask.empty_rows,
+            history_prior=mask.history_prior,
+            history_mix=mask.history_mix,
             scale=scale,
             dropout_p=dropout_p,
             training=training,

@@ -1,0 +1,29 @@
+--- kernel_forward.h
++++ kernel_gqa.h
+@@ -147,3 +147,5 @@
+     output_accum_t* output_accum_ptr = nullptr;
++    float* captured_logits = nullptr;
++    int32_t capture_rows = 0;
+     // [num_heads, num_queries] - can be null
+     lse_scalar_t* logsumexp_ptr = nullptr;
+@@ -900,3 +902,20 @@
++      if (p.captured_logits != nullptr) {
++        auto lane_offset = MM0::AccumLambdaIterator::get_lane_offset(
++            my_lane_id, my_warp_id, iteratorC_tile_offset);
++        float* const head_scores = p.captured_logits
++            + int64_t(blockIdx.y) * p.capture_rows * p.num_keys;
++        MM0::AccumLambdaIterator::iterateRows(
++            lane_offset,
++            [&](int) {},
++            [&](int row, int column, int index) {
++              const int position = iter_key_start + column;
++              if (row < p.capture_rows && position < p.num_keys) {
++                head_scores[int64_t(row) * p.num_keys + position] = accum[index];
++              }
++            },
++            [&](int) {});
++      }
++
+       // Update `mi` from accum stored in registers
+       // Also does accum[i] <- exp(accum[i] - mi)
+       iterative_softmax<typename MM0::Mma::Operator::IteratorC>(

@@ -113,11 +113,15 @@ class DecoderLayer(nn.Module):
         update = self.input_layernorm(hidden)
         if self.attention_conv is not None:
             update, coefficients = self.attention_conv.prepare(update)
+        cache_options = (
+            {"kv_prefix": inputs.kv_prefix} if inputs.kv_prefix is not None else {}
+        )
         update = self.self_attn(
             update,
             attention=inputs.attention,
             position_embeddings=inputs.position_embeddings,
             target_context=inputs.target_context,
+            **cache_options,
         )
         if self.attention_conv is not None:
             update = self.attention_conv.finish(update, coefficients)

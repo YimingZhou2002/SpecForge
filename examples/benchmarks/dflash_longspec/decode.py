@@ -1,0 +1,229 @@
+"""Single-request HF reference decoding with the canonical DFlash draft."""
+
+import hashlib
+from dataclasses import replace
+from time import perf_counter
+
+import torch
+from transformers import DynamicCache
+
+from specforge.algorithms.objectives.dflash_context import selected_layer_inputs
+from specforge.modeling.draft.layers.attention.kv import AttentionKV
+
+from .target_ema import Qwen3AttentionEMA, target_features
+
+
+def now(device):
+    torch.cuda.synchronize(device)
+    return perf_counter()
+
+
+class DraftContextCache:
+    """Cache the draft's projected target context, indexed by absolute position."""
+
+    def __init__(self, draft, capacity):
+        self.draft = draft
+        self.capacity = capacity
+        self.storage = []
+        self.length = 0
+
+    def append(self, features):
+        context = self.draft.fusion(features)
+        end = self.length + context.shape[1]
+        positions = torch.arange(self.length, end, device=context.device)[None]
+        for index, layer in enumerate(self.draft.backbone.layers):
+            rotary = self.draft.backbone.rotary[index]
+            tables = rotary(context, positions) if rotary is not None else None
+            kv = layer.self_attn.project_context_kv(context, tables)
+            if len(self.storage) == index:
+                self.storage.append(
+                    AttentionKV(
+                        *(
+                            t.new_empty((*t.shape[:2], self.capacity, t.shape[-1]))
+                            for t in (kv.key, kv.value)
+                        )
+                    )
+                )
+            destination = self.storage[index]
+            destination.key[:, :, self.length : end].copy_(kv.key)
+            destination.value[:, :, self.length : end].copy_(kv.value)
+        self.length = end
+
+    def layer_inputs(self, queries, positions, *, scores=None, alpha=0.0):
+        index = (
+            positions
+            if positions is not None
+            else torch.arange(self.length, device=queries.device)
+        )
+        entries = selected_layer_inputs(
+            self.draft.config.draft,
+            index[None],
+            queries,
+            queries.new_ones(1, dtype=torch.bool),
+            scores=scores[None] if scores is not None else None,
+            alpha=alpha,
+        )
+        output = []
+        for entry, storage in zip(entries, self.storage, strict=True):
+            keys, values = (
+                storage.key[:, :, : self.length],
+                storage.value[:, :, : self.length],
+            )
+            if positions is not None and positions.numel() != self.length:
+                keys = keys.index_select(2, positions)
+                values = values.index_select(2, positions)
+            output.append(
+                replace(
+                    entry, position_ids=queries, kv_prefix=AttentionKV(keys, values)
+                )
+            )
+        return tuple(output)
+
+
+@torch.inference_mode()
+def decode(
+    target,
+    draft,
+    prompt,
+    *,
+    limit,
+    eos,
+    policy=None,
+    tap=None,
+    chunk_size=512,
+    audit_logits=False,
+):
+    config = draft.config.draft.spec_config
+    protocol = config.protocol
+    layers = tuple(config.target_features.target_layer_ids)
+    if protocol.t1_input_slot is not None:
+        raise ValueError("reference decode supports standard DFlash blocks")
+    block_size = protocol.num_model_slots
+    if tap is not None and (policy is None or block_size != 16):
+        raise ValueError("CUTLASS capture requires EMA and 16-token verification")
+    cache = DynamicCache(config=target.config)
+    draft_cache = DraftContextCache(draft, prompt.shape[1] + limit + block_size)
+    ema = Qwen3AttentionEMA(target, layers) if policy is not None else None
+    chunks = []
+    target_prefill = signal_prefill = 0.0
+    device = prompt.device
+    length = prompt.shape[1]
+    for start in range(0, length, chunk_size):
+        chunk = prompt[:, start : start + chunk_size]
+        started = now(device)
+        output = target.model(
+            chunk, past_key_values=cache, use_cache=True, output_hidden_states=True
+        )
+        chunks.append(target_features(output, layers))
+        target_prefill += now(device) - started
+        if ema is not None:
+            started = now(device)
+            ema.commit(
+                output, start, chunk.shape[1], from_position=max(0, length - 128)
+            )
+            signal_prefill += now(device) - started
+    started = now(device)
+    anchor = target.lm_head(output.last_hidden_state[:, -1:]).argmax(-1)
+    context = torch.cat(chunks, dim=1)
+    del chunks, output
+    target_prefill += now(device) - started
+    tokens, rounds = [anchor.item()], []
+    decode_start = now(device)
+    while len(tokens) < limit and tokens[-1] not in eos:
+        started = now(device)
+        selected = prior = None
+        if ema is not None:
+            scores = ema.prefix_scores()
+            selected = policy.select(scores)
+            if policy.alpha:
+                prior = scores[selected]
+        gather_ms = (now(device) - started) * 1000
+
+        started = now(device)
+        draft_cache.append(context)
+        queries = torch.arange(length, length + block_size, device=device)[None]
+        ids = torch.full_like(queries, config.target_features.mask_token_id)
+        ids[:, :1] = anchor
+        entries = draft_cache.layer_inputs(
+            queries,
+            selected,
+            scores=prior,
+            alpha=0.0 if policy is None else policy.alpha,
+        )
+        hidden = draft.backbone(draft.embed_tokens(ids), entries)
+        ids[:, 1:] = draft.compute_logits(hidden[:, 1:]).argmax(-1)
+        draft_ms = (now(device) - started) * 1000
+
+        started = now(device)
+        if tap is None:
+            output = target.model(
+                ids, past_key_values=cache, use_cache=True, output_hidden_states=True
+            )
+        else:
+            with tap.capture():
+                output = target.model(
+                    ids,
+                    past_key_values=cache,
+                    use_cache=True,
+                    output_hidden_states=True,
+                )
+        logits = target.lm_head(output.last_hidden_state)
+        posterior = logits.argmax(-1)
+        verify_ms = (now(device) - started) * 1000
+        audit = {}
+        if audit_logits:
+            raw = logits.contiguous().view(torch.uint8).cpu().numpy()
+            audit["logits_sha256"] = hashlib.sha256(raw).hexdigest()
+        del logits
+
+        started = now(device)
+        accepted = int(
+            (ids[:, 1:] == posterior[:, :-1]).long().cumprod(dim=1).sum().item()
+        )
+        committed = accepted + 1
+        if committed < block_size:
+            cache.crop(committed - block_size)
+        if ema is not None:
+            ema.commit(output, length, committed, tap=tap)
+        anchor = posterior[:, accepted : accepted + 1]
+        length += committed
+        context = target_features(output, layers)[:, :committed].contiguous()
+        stats_ms = (now(device) - started) * 1000
+        for token in ids[0, 1:committed].tolist() + [anchor.item()]:
+            tokens.append(token)
+            if len(tokens) >= limit or token in eos:
+                break
+        rounds.append(
+            {
+                "accepted": accepted,
+                "gather_ms": gather_ms,
+                "draft_ms": draft_ms,
+                "verify_ms": verify_ms,
+                "stats_ms": stats_ms,
+                **audit,
+            }
+        )
+    return tokens, {
+        "rounds": rounds,
+        "decode_seconds": now(device) - decode_start,
+        "target_prefill_seconds": target_prefill,
+        "signal_prefill_seconds": signal_prefill,
+    }
+
+
+@torch.inference_mode()
+def greedy_reference(target, prompt, *, limit, eos, chunk_size=512, min_new=0):
+    cache = DynamicCache(config=target.config)
+    for chunk in prompt.split(chunk_size, dim=1):
+        output = target.model(chunk, past_key_values=cache, use_cache=True)
+    tokens = []
+    for index in range(limit):
+        logits = target.lm_head(output.last_hidden_state[:, -1:])
+        if index < min_new and eos:
+            logits[..., sorted(eos)] = -torch.inf
+        token = logits.argmax(-1)
+        tokens.append(token.item())
+        if tokens[-1] in eos or index + 1 == limit:
+            break
+        output = target.model(token, past_key_values=cache, use_cache=True)
+    return tokens

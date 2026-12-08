@@ -1,8 +1,9 @@
 """Canonical DFlash: token modules, target fusion and a sequential backbone."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
+import torch
 from torch import Tensor
 from transformers.utils import ModelOutput
 
@@ -66,6 +67,7 @@ class DFlashDraftModel(DraftPreTrainedModel):
         *,
         mtp_features: Tensor | None = None,
         output_logits: bool = True,
+        context_indices: Tensor | None = None,
     ) -> DFlashOutput:
         if input_ids.ndim != 2:
             raise ValueError("input_ids must be [batch, draft_sequence]")
@@ -79,15 +81,34 @@ class DFlashDraftModel(DraftPreTrainedModel):
             slots=protocol.num_model_slots,
             t1_slot=protocol.t1_input_slot,
         )
-        prepared = prepare_context_inputs(
-            self.fusion,
-            target_features,
-            layer_inputs,
-            num_layers=self.backbone.num_layers,
-        )
+        if context_indices is None:
+            prepared = prepare_context_inputs(
+                self.fusion,
+                target_features,
+                layer_inputs,
+                num_layers=self.backbone.num_layers,
+            )
+        else:
+            batch, blocks, _ = context_indices.shape
+            if input_ids.shape[0] != batch or input_ids.shape[1] % blocks:
+                raise ValueError("selected context must align with the draft blocks")
+            length = target_features.shape[1]
+            rows = torch.arange(batch, device=context_indices.device) * length
+            flat_indices = context_indices.clamp_min(0) + rows[:, None, None]
+            unique, inverse = flat_indices.unique(return_inverse=True)
+            # Project each selected source row once, even if many anchors share it.
+            features = target_features.flatten(0, 1).index_select(0, unique)[None]
+            projected = self.fusion(features)[0]
+            context = projected[inverse].flatten(0, 1)
+            prepared = tuple(
+                replace(entry, target_context=context) for entry in layer_inputs
+            )
+            embeddings = embeddings.reshape(batch * blocks, -1, embeddings.shape[-1])
         hidden, expert_routing = self.backbone(
             embeddings, prepared, return_routing=True
         )
+        if context_indices is not None:
+            hidden = hidden.reshape(*input_ids.shape, hidden.shape[-1])
         return DFlashOutput(
             hidden_states=hidden,
             logits=self.compute_logits(hidden) if output_logits else None,

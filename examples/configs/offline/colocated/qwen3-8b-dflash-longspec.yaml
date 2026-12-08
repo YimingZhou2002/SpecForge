@@ -1,0 +1,40 @@
+model:
+  target_model_path: Qwen/Qwen3-8B
+  target_backend: sglang
+  embedding_key: model.embed_tokens.weight
+  torch_dtype: bfloat16
+
+draft: specforge/config/draft/presets/qwen3-8b-dflash.yaml
+
+data:
+  hidden_states_path: ./cache/longspec/train/features
+  eval_hidden_states_path: ./cache/longspec/val/features
+  max_length: 34816
+  chat_template: qwen
+  cache_dir: ./cache
+
+training:
+  weighting:
+    kind: exponential
+    gamma: 7.0
+  num_epochs: 1
+  max_steps: 3072
+  batch_size: 1
+  learning_rate: 5.0e-6
+  attention_backend: sdpa
+  objective_options:
+    num_anchors: 16
+    use_captured_anchors: true
+  save_interval: 512
+  eval_interval: 512
+  log_interval: 50
+  seed: 120732
+
+run_id: qwen3-8b-dflash-longspec
+output_dir: ./outputs/qwen3-8b-dflash-longspec
+
+deployment:
+  mode: local_colocated
+  trainer:
+    nnodes: 1
+    nproc_per_node: 1
