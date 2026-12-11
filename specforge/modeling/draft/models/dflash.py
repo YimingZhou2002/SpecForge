@@ -1,9 +1,8 @@
 """Canonical DFlash: token modules, target fusion and a sequential backbone."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
-import torch
 from torch import Tensor
 from transformers.utils import ModelOutput
 
@@ -11,7 +10,7 @@ from ..hf_config import SpecForgeDraftConfig
 from ..layers.inputs import ExpertRouting, LayerInputs
 from ..pretrained import DraftPreTrainedModel
 from .assembly import build_target_context_modules
-from .context import prepare_context_inputs
+from .context import prepare_context_blocks
 from .registry import register_draft_model
 from .token_feature_fusion import apply_mtp_conditioning, build_mtp_conditioner
 
@@ -81,29 +80,14 @@ class DFlashDraftModel(DraftPreTrainedModel):
             slots=protocol.num_model_slots,
             t1_slot=protocol.t1_input_slot,
         )
-        if context_indices is None:
-            prepared = prepare_context_inputs(
-                self.fusion,
-                target_features,
-                layer_inputs,
-                num_layers=self.backbone.num_layers,
-            )
-        else:
-            batch, blocks, _ = context_indices.shape
-            if input_ids.shape[0] != batch or input_ids.shape[1] % blocks:
-                raise ValueError("selected context must align with the draft blocks")
-            length = target_features.shape[1]
-            rows = torch.arange(batch, device=context_indices.device) * length
-            flat_indices = context_indices.clamp_min(0) + rows[:, None, None]
-            unique, inverse = flat_indices.unique(return_inverse=True)
-            # Project each selected source row once, even if many anchors share it.
-            features = target_features.flatten(0, 1).index_select(0, unique)[None]
-            projected = self.fusion(features)[0]
-            context = projected[inverse].flatten(0, 1)
-            prepared = tuple(
-                replace(entry, target_context=context) for entry in layer_inputs
-            )
-            embeddings = embeddings.reshape(batch * blocks, -1, embeddings.shape[-1])
+        embeddings, prepared = prepare_context_blocks(
+            self.fusion,
+            target_features,
+            layer_inputs,
+            embeddings,
+            num_layers=self.backbone.num_layers,
+            indices=context_indices,
+        )
         hidden, expert_routing = self.backbone(
             embeddings, prepared, return_routing=True
         )

@@ -1,6 +1,6 @@
 """Causal EMA context selection shared by DFlash training and reference decode."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 from torch import Tensor
@@ -12,12 +12,24 @@ from specforge.modeling.draft.layers.attention.masks import (
 )
 from specforge.modeling.draft.layers.inputs import LayerInputs
 
+from .inputs import gather, prepare_blocks
+
+CONTEXT_OPTIONS = (
+    "context_top_k",
+    "context_window",
+    "context_ema_alpha",
+    "context_chunk_size",
+    "use_captured_anchors",
+)
+CAPTURE_ANCHORS = "dflash_capture_anchors"
+
 
 @dataclass(frozen=True)
 class EMAContext:
     top_k: int
     window: int
     alpha: float = 0.0
+    chunk_size: int = 0
 
     def __post_init__(self):
         if any(
@@ -26,6 +38,12 @@ class EMAContext:
             raise ValueError("EMA context requires a positive top_k and window")
         if not 0 <= self.alpha <= 1:
             raise ValueError("EMA attention alpha must be in [0, 1]")
+        if (
+            type(self.chunk_size) is not int
+            or self.chunk_size < 0
+            or (self.chunk_size and self.top_k % self.chunk_size)
+        ):
+            raise ValueError("EMA chunk size must divide the older-token budget")
 
     @property
     def budget(self):
@@ -34,6 +52,8 @@ class EMAContext:
     @property
     def feature_keys(self):
         prefix = f"ema_{self.top_k}_{self.window}"
+        if self.chunk_size:
+            prefix += f"_chunk{self.chunk_size}"
         return f"{prefix}_positions", f"{prefix}_scores"
 
     def select(self, scores: Tensor) -> Tensor:
@@ -44,7 +64,17 @@ class EMAContext:
         if length <= self.budget:
             return torch.arange(length, device=scores.device)
         boundary = length - self.window
-        older = scores[:boundary].topk(self.top_k).indices.sort().values
+        if self.chunk_size:
+            size = self.chunk_size
+            complete = boundary // size
+            chunks = scores[: complete * size].view(complete, size).amax(dim=1)
+            ids = chunks.argsort(descending=True, stable=True)[: self.top_k // size]
+            older = (
+                ids.sort().values[:, None] * size
+                + torch.arange(size, device=scores.device)
+            ).flatten()
+        else:
+            older = scores[:boundary].topk(self.top_k).indices.sort().values
         return torch.cat((older, torch.arange(boundary, length, device=scores.device)))
 
 
@@ -77,3 +107,105 @@ def selected_layer_inputs(config, positions, queries, keep, *, scores=None, alph
     )
     entry = LayerInputs(position_ids=keys, attention_layout=layout)
     return (entry,) * len(config.layer_types)
+
+
+@dataclass(kw_only=True)
+class DFlashContextOptions:
+    context_top_k: int = 0
+    context_window: int = 0
+    context_ema_alpha: float = 0.0
+    context_chunk_size: int = 0
+    use_captured_anchors: bool = False
+
+    def __post_init__(self):
+        if self.context_policy is None and (
+            self.context_ema_alpha or self.context_chunk_size
+        ):
+            raise ValueError(
+                "EMA blending and chunk selection require an EMA context policy"
+            )
+
+    @property
+    def context_policy(self):
+        if self.context_top_k or self.context_window:
+            return EMAContext(
+                self.context_top_k,
+                self.context_window,
+                self.context_ema_alpha,
+                self.context_chunk_size,
+            )
+        return None
+
+    @property
+    def capture_keys(self):
+        policy = self.context_policy
+        if policy is not None:
+            positions, scores = policy.feature_keys
+            return (
+                (CAPTURE_ANCHORS, positions, scores)
+                if policy.alpha
+                else (CAPTURE_ANCHORS, positions)
+            )
+        return (CAPTURE_ANCHORS,) if self.use_captured_anchors else ()
+
+    def prepare_context(self, runtime, batch, num_anchors):
+        model = runtime.draft_model
+        config = model.config.draft
+        policy = self.context_policy
+        if self.capture_keys:
+            anchors = batch[CAPTURE_ANCHORS][:, :num_anchors]
+            batch = {
+                **batch,
+                "anchors": anchors.clamp_min(0),
+                "anchor_keep": anchors >= 0,
+            }
+        blocks = prepare_blocks(
+            config,
+            batch,
+            num_anchors=num_anchors,
+            sequence_parallel=runtime.sequence_parallel,
+        )
+        if policy is None:
+            return blocks, blocks.layer_inputs, {}
+        protocol = config.spec_config.protocol
+        if protocol.t1_input_slot is not None:
+            raise ValueError("EMA context requires a standard anchored block")
+        positions_key, scores_key = policy.feature_keys
+        positions = batch[positions_key][:, :num_anchors].long()
+        scores = batch[scores_key][:, :num_anchors] if policy.alpha else None
+        committed = blocks.anchors + protocol.input_offset + protocol.context_end_offset
+        valid = (positions >= 0) & (positions < committed[..., None])
+        if "attention_mask" in batch:
+            valid = valid & gather(batch["attention_mask"].bool(), positions)
+        positions = positions.masked_fill(~valid, -1)
+        slots = torch.arange(protocol.num_model_slots, device=positions.device)
+        queries = blocks.anchors[..., None] + protocol.input_offset + slots
+        layer_inputs = selected_layer_inputs(
+            config,
+            positions.flatten(0, 1),
+            queries.flatten(0, 1),
+            blocks.keep.flatten(),
+            scores=scores.flatten(0, 1) if scores is not None else None,
+            alpha=policy.alpha,
+        )
+        return blocks, layer_inputs, {"context_indices": positions}
+
+
+def resolve_dflash_context_training(objective, requirements):
+    keys = objective.capture_keys
+    if not keys:
+        return requirements
+    policy = objective.context_policy
+    return replace(
+        requirements,
+        capture_method=None,
+        offline_anchor_features=keys,
+        supports_sequence_parallel=False,
+        host_inputs=None,
+        samples_anchors=False,
+        attention_backends=(
+            frozenset({"eager"})
+            if policy and policy.alpha
+            else requirements.attention_backends - {"usp"}
+        ),
+    )

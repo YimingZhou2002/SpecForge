@@ -91,3 +91,74 @@ Use `--cutlass-tap-library /path/to/tap.so` for a custom library location.
 Use `--no-cutlass-tap` to run the QK recomputation control. The report records
 which path produced the EMA. Benchmarking with `--audit-logits` records the
 exact verification logits as hashes and adds synchronization overhead.
+
+## DFlash2
+
+Use `examples/configs/offline/colocated/qwen3-8b-dflash2-longspec.yaml` with
+the same capture files and context overrides. Set
+`initialization.weights_from.checkpoint` to the canonical Qwen3-8B DFlash
+artifact shared by the five arms. The recipe adds grouped causal convolution
+and the native DFlash2 candidate selector to that initialization.
+
+The HF benchmark accepts DFlash2 checkpoints directly and verifies one greedy
+chain from the native candidate selector. Pass the same context options as in
+training. Use `--documents-per-domain` for a balanced LongSpec subset.
+
+## Qwen4 full LongSpec run
+
+Initialize from `incoai/Qwen4-35B-A3B-DFlash2` at
+`c5a9152602aa9af9165e518f1df3aa09688217fe` with official BF16
+`Qwen/Qwen4-35B-A3B` at `c93e56b88723044caa5fb44d752795e41f7a0cc8`.
+`qwen4_import` verifies the serving artifact against the canonical model and
+writes two initializations with identical tensors. `stock` keeps the released
+2,048-token causal window. `global` removes the fixed window and retains
+causal attention. Use `global` for the full-history and all four EMA arms.
+The EMA mixture uses 512 retrieved tokens, 512 recent tokens and α = 0.25.
+The draft keeps the released eight slots, convolutions and candidate selector.
+
+`qwen4_data` freezes 8,192 training documents and 60 validation documents in
+the historical LongSpec mixture using the Qwen4 tokenizer. It records any
+same-domain replacements needed to reach exact 16K and 32K lengths. The full
+test has 150 documents per length, evenly split among book, arXiv and code.
+
+Launch `python -m examples.benchmarks.dflash_longspec.qwen4_full RUN` after
+preparing the pinned input directories and their reports under `RUN`.
+The runner uses Transformers 5.27, checks 32K greedy parity, regenerates up
+to 256 new tokens from the new target per training prompt, then fine-tunes
+each arm for two epochs with effective batch eight, 16 anchors per example,
+and a peak learning rate of 5e-6. It validates every 256 updates and finishes
+at step 2,048. One target process captures each scheduled training example
+into a bounded shared-memory queue. The launcher deletes each record after
+all six arms acknowledge it. Evaluation generates up to 2,048 tokens per
+request and records per-document acceptance, tokens and latency.
+
+Qwen4 uses the merged hidden state at the DFlash2 capture boundary and the
+target's post-indexer QSA probabilities to update EMA on committed rows.
+All arms use the same HF target arithmetic. Qwen4 does not use the Qwen3
+CUTLASS tap. Logs are in `RUN/logs`, and `RUN/reports/full.json` records the
+exit status, checkpoints and evaluation reports.
+
+## Qwen3.8-27B
+
+Use official BF16 `Qwen/Qwen3.8-27B` and the pretrained
+`incoai/Qwen3.8-27B-DFlash2` at `015e795645c74b1a0eeef3b570031fb62e769bc5`.
+Pass `--target /path/to/Qwen3.8-27B` to the same full runner. The release
+uses an eight-slot, bidirectional draft block and a 2,048-token window.
+The full-history and EMA arms retain the block layout and remove that window.
+The draft's five hidden taps use zero-based layers 5, 19, 33, 47 and 61.
+EMA uses the preceding full-attention layers 3, 19, 31, 47 and 59. One frozen
+target forward provides the features and probabilities at each training anchor.
+
+The runner first checks 8-token verification against target greedy at 32K.
+If it finds a token difference, it verifies one token at a time for the
+acceptance comparison. The report records `block` or `serial` verification.
+The serial verifier issues one target forward per committed token. Use its
+acceptance and greedy parity as correctness metrics. Its throughput describes
+the reference harness. The block verifier issues one target forward per round.
+
+Use `qwen38_verify_audit` to compare these paths on the same frozen LongSpec
+requests. Use `qwen38_sglang_smoke` with the window checkpoint exported via
+`specforge export --converter sglang` to compare native autoregressive and
+DFlash2 decoding. The native benchmark sends the frozen prompt IDs to SGLang
+and records both verification counts and output-token differences. EMA
+selection and attention mixing require serving-side integration.

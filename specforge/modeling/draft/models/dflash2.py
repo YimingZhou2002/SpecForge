@@ -12,7 +12,7 @@ from ..hf_config import SpecForgeDraftConfig
 from ..layers.inputs import LayerInputs
 from ..pretrained import DraftPreTrainedModel
 from .assembly import build_target_context_modules
-from .context import prepare_context_inputs
+from .context import prepare_context_blocks
 from .registry import register_draft_model
 from .token_feature_fusion import apply_mtp_conditioning, build_mtp_conditioner
 
@@ -84,6 +84,7 @@ class DFlash2DraftModel(DraftPreTrainedModel):
         *,
         mtp_features: Tensor | None = None,
         output_logits: bool = True,
+        context_indices: Tensor | None = None,
     ) -> DFlash2Output:
         if input_ids.ndim != 2:
             raise ValueError("input_ids must be [batch, draft_sequence]")
@@ -97,12 +98,16 @@ class DFlash2DraftModel(DraftPreTrainedModel):
             slots=protocol.num_model_slots,
             t1_slot=protocol.t1_input_slot,
         )
-        prepared = prepare_context_inputs(
+        embeddings, prepared = prepare_context_blocks(
             self.fusion,
             target_features,
             layer_inputs,
+            embeddings,
             num_layers=self.backbone.num_layers,
+            indices=context_indices,
         )
         hidden = self.backbone(embeddings, prepared)
+        if context_indices is not None:
+            hidden = hidden.reshape(*input_ids.shape, hidden.shape[-1])
         logits = self.compute_logits(hidden) if output_logits else None
         return DFlash2Output(hidden_states=hidden, logits=logits)

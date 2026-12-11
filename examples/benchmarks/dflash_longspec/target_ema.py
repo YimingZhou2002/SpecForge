@@ -5,6 +5,8 @@ from transformers.models.qwen3.modeling_qwen3 import rotate_half
 
 from specforge.algorithms.objectives.dflash_context import update_ema
 
+from .qwen4 import HYBRID_QWEN_TYPES
+
 
 def target_features(output, layers):
     # HF hidden_states[0] is the embedding stream.
@@ -56,3 +58,29 @@ class Qwen3AttentionEMA:
 
     def prefix_scores(self):
         return sum(self.scores)
+
+
+class CapturedAttentionEMA:
+    def __init__(self, layers, beta=0.9):
+        self.layers = layers
+        self.beta = beta
+        self.scores = [None] * len(layers)
+
+    def commit(self, output, start, count, *, from_position=0, tap=None):
+        if tap is not None:
+            raise ValueError("This target captures probabilities directly")
+        first = max(0, from_position - start)
+        if first >= count:
+            return
+        for i, layer in enumerate(self.layers):
+            rows = output.attention_rows[layer][first:count, : start + count]
+            self.scores[i] = update_ema(self.scores[i], rows, self.beta)
+
+    def prefix_scores(self):
+        return sum(self.scores)
+
+
+def target_attention_ema(target, layers):
+    if target.config.model_type in HYBRID_QWEN_TYPES:
+        return CapturedAttentionEMA(target.ema_layers)
+    return Qwen3AttentionEMA(target, layers)

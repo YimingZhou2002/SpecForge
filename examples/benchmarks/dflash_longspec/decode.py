@@ -9,8 +9,23 @@ from transformers import DynamicCache
 
 from specforge.algorithms.objectives.dflash_context import selected_layer_inputs
 from specforge.modeling.draft.layers.attention.kv import AttentionKV
+from specforge.modeling.draft.models.dflash2 import DFlash2DraftModel
 
-from .target_ema import Qwen3AttentionEMA, target_features
+from .qwen4 import HYBRID_QWEN_TYPES
+from .target_ema import target_attention_ema, target_features
+
+
+def propose(draft, hidden, anchor):
+    logits = draft.compute_logits(hidden)
+    if isinstance(draft, DFlash2DraftModel):
+        scores, candidates = logits.topk(draft.candidate_selector.top_k, dim=-1)
+        return draft.candidate_selector.greedy_path(
+            candidate_ids=candidates,
+            unary_logits=scores,
+            hidden_states=hidden,
+            anchor_token_ids=anchor[:, 0],
+        )
+    return logits.argmax(-1)
 
 
 def now(device):
@@ -80,6 +95,25 @@ class DraftContextCache:
         return tuple(output)
 
 
+def verify_serial(target, ids, cache, layers, ema, length):
+    features = []
+    for index in range(ids.shape[1]):
+        output = target.model(
+            ids[:, index : index + 1],
+            past_key_values=cache,
+            use_cache=True,
+            output_hidden_states=True,
+        )
+        features.append(target_features(output, layers))
+        if ema is not None:
+            ema.commit(output, length + index, 1)
+        anchor = target.lm_head(output.last_hidden_state).argmax(-1).to(ids.device)
+        if index + 1 == ids.shape[1] or not torch.equal(
+            ids[:, index + 1 : index + 2], anchor
+        ):
+            return index, anchor, torch.cat(features, dim=1)
+
+
 @torch.inference_mode()
 def decode(
     target,
@@ -92,6 +126,7 @@ def decode(
     tap=None,
     chunk_size=512,
     audit_logits=False,
+    verification="block",
 ):
     config = draft.config.draft.spec_config
     protocol = config.protocol
@@ -99,20 +134,34 @@ def decode(
     if protocol.t1_input_slot is not None:
         raise ValueError("reference decode supports standard DFlash blocks")
     block_size = protocol.num_model_slots
-    if tap is not None and (policy is None or block_size != 16):
+    if tap is not None and (
+        policy is None or block_size != 16 or verification != "block"
+    ):
         raise ValueError("CUTLASS capture requires EMA and 16-token verification")
+    if audit_logits and verification != "block":
+        raise ValueError("logit auditing requires block verification")
     cache = DynamicCache(config=target.config)
     draft_cache = DraftContextCache(draft, prompt.shape[1] + limit + block_size)
-    ema = Qwen3AttentionEMA(target, layers) if policy is not None else None
+    ema = target_attention_ema(target, layers) if policy is not None else None
     chunks = []
     target_prefill = signal_prefill = 0.0
     device = prompt.device
     length = prompt.shape[1]
+    hybrid = target.config.model_type in HYBRID_QWEN_TYPES
     for start in range(0, length, chunk_size):
         chunk = prompt[:, start : start + chunk_size]
         started = now(device)
+        capture_opts = (
+            {"capture_attention": start + chunk.shape[1] > length - 128}
+            if hybrid
+            else {}
+        )
         output = target.model(
-            chunk, past_key_values=cache, use_cache=True, output_hidden_states=True
+            chunk,
+            past_key_values=cache,
+            use_cache=True,
+            output_hidden_states=True,
+            **capture_opts,
         )
         chunks.append(target_features(output, layers))
         target_prefill += now(device) - started
@@ -123,11 +172,21 @@ def decode(
             )
             signal_prefill += now(device) - started
     started = now(device)
-    anchor = target.lm_head(output.last_hidden_state[:, -1:]).argmax(-1)
+    anchor = target.lm_head(output.last_hidden_state[:, -1:]).argmax(-1).to(device)
     context = torch.cat(chunks, dim=1)
     del chunks, output
     target_prefill += now(device) - started
     tokens, rounds = [anchor.item()], []
+    draft_windows = {
+        cfg.sliding_window for cfg in draft.config.draft.attention_configs.values()
+    }
+    draft_window = (
+        min(draft_windows)
+        if len(draft_windows) == 1 and None not in draft_windows
+        else None
+    )
+    if hybrid and verification == "block":
+        cache.activate_past_recording(recurrent_states_to_keep=block_size)
     decode_start = now(device)
     while len(tokens) < limit and tokens[-1] not in eos:
         started = now(device)
@@ -137,6 +196,8 @@ def decode(
             selected = policy.select(scores)
             if policy.alpha:
                 prior = scores[selected]
+        elif draft_window is not None and length >= draft_window:
+            selected = torch.arange(length - draft_window + 1, length, device=device)
         gather_ms = (now(device) - started) * 1000
 
         started = now(device)
@@ -151,10 +212,31 @@ def decode(
             alpha=0.0 if policy is None else policy.alpha,
         )
         hidden = draft.backbone(draft.embed_tokens(ids), entries)
-        ids[:, 1:] = draft.compute_logits(hidden[:, 1:]).argmax(-1)
+        ids[:, 1:] = propose(draft, hidden[:, 1:], anchor)
         draft_ms = (now(device) - started) * 1000
 
         started = now(device)
+        if verification == "serial":
+            accepted, anchor, context = verify_serial(
+                target, ids, cache, layers, ema, length
+            )
+            length += accepted + 1
+            verify_ms = (now(device) - started) * 1000
+            for token in ids[0, 1 : accepted + 1].tolist() + [anchor.item()]:
+                tokens.append(token)
+                if len(tokens) >= limit or token in eos:
+                    break
+            rounds.append(
+                {
+                    "accepted": accepted,
+                    "target_forwards": accepted + 1,
+                    "gather_ms": gather_ms,
+                    "draft_ms": draft_ms,
+                    "verify_ms": verify_ms,
+                    "stats_ms": 0.0,
+                }
+            )
+            continue
         if tap is None:
             output = target.model(
                 ids, past_key_values=cache, use_cache=True, output_hidden_states=True
@@ -168,12 +250,13 @@ def decode(
                     output_hidden_states=True,
                 )
         logits = target.lm_head(output.last_hidden_state)
-        posterior = logits.argmax(-1)
+        posterior = logits.argmax(-1).to(device)
         verify_ms = (now(device) - started) * 1000
         audit = {}
         if audit_logits:
             raw = logits.contiguous().view(torch.uint8).cpu().numpy()
             audit["logits_sha256"] = hashlib.sha256(raw).hexdigest()
+            audit["verification_input_ids"] = ids[0].tolist()
         del logits
 
         started = now(device)
@@ -181,7 +264,7 @@ def decode(
             (ids[:, 1:] == posterior[:, :-1]).long().cumprod(dim=1).sum().item()
         )
         committed = accepted + 1
-        if committed < block_size:
+        if hybrid or committed < block_size:
             cache.crop(committed - block_size)
         if ema is not None:
             ema.commit(output, length, committed, tap=tap)
@@ -196,6 +279,7 @@ def decode(
         rounds.append(
             {
                 "accepted": accepted,
+                "target_forwards": 1,
                 "gather_ms": gather_ms,
                 "draft_ms": draft_ms,
                 "verify_ms": verify_ms,
@@ -221,7 +305,7 @@ def greedy_reference(target, prompt, *, limit, eos, chunk_size=512, min_new=0):
         logits = target.lm_head(output.last_hidden_state[:, -1:])
         if index < min_new and eos:
             logits[..., sorted(eos)] = -torch.inf
-        token = logits.argmax(-1)
+        token = logits.argmax(-1).to(prompt.device)
         tokens.append(token.item())
         if tokens[-1] in eos or index + 1 == limit:
             break

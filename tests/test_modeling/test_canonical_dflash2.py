@@ -7,6 +7,8 @@ from tempfile import TemporaryDirectory
 
 import torch
 
+from specforge.algorithms.objectives.dflash_context import selected_layer_inputs
+from specforge.algorithms.objectives.registry import resolve_objective
 from specforge.config.draft.architecture import DFlash2Spec
 from specforge.config.draft.conv import GroupedCausalConvSpec
 from specforge.config.draft.layer import LayerSpec
@@ -69,6 +71,47 @@ def score(model, output, options):
 
 
 class CanonicalDFlash2Test(unittest.TestCase):
+
+    def test_sparse_context_preserves_block_convolution_and_selector(self):
+        config = dflash2_config()
+        model = build_draft_model(config)
+        positions = torch.tensor([[[0, 2], [0, 4]]])
+        queries = torch.arange(8)[None] + torch.tensor([[3], [5]])
+        inputs = selected_layer_inputs(
+            config,
+            positions[0],
+            queries,
+            torch.tensor([True, True]),
+            scores=torch.tensor([[1.0, 2.0], [2.0, 1.0]]),
+            alpha=0.25,
+        )
+        ids = torch.arange(16).reshape(1, 16)
+        features = torch.randn(1, 5, 64)
+        actual = model(ids, features, inputs, context_indices=positions)
+        separate = model(ids.reshape(2, 8), features[0, positions[0]], inputs)
+        torch.testing.assert_close(
+            actual.logits, separate.logits.reshape_as(actual.logits)
+        )
+        score(
+            model,
+            actual,
+            {
+                "candidate_ids": torch.zeros(1, 16, 3, dtype=torch.long),
+                "predecessor_ids": ids,
+            },
+        ).sum().backward()
+        self.assertIsNotNone(model.fusion.fc.weight.grad)
+        self.assertIsNotNone(model.candidate_selector.successor_codebook.grad)
+        objective = resolve_objective(
+            "DFlash2DraftModel",
+            options={
+                "context_top_k": 1,
+                "context_window": 1,
+                "context_ema_alpha": 0.25,
+            },
+        )
+        self.assertEqual(objective.registration.training.attention_backends, {"eager"})
+        self.assertIn("ema_1_1_scores", objective.registration.inputs)
 
     def test_bound_weights_checkpointing_and_hf_restore(self):
         config = dflash2_config(bound=True)

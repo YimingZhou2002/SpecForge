@@ -6,6 +6,11 @@ import torch
 
 from ..base import check_options
 from ..configuration import LossDefinition
+from ..dflash_context import (
+    CONTEXT_OPTIONS,
+    DFlashContextOptions,
+    resolve_dflash_context_training,
+)
 from ..diagnostics import (
     accepted_length_tag,
     block_diagnostics,
@@ -13,7 +18,7 @@ from ..diagnostics import (
     report_token_loss,
 )
 from ..execution import accepted_draft_tokens
-from ..inputs import prepare_anchor_capacity, prepare_blocks
+from ..inputs import prepare_anchor_capacity
 from ..losses import TokenLoss, decay_weighting
 from ..plan import LossPlan, LossTerm
 from ..predictions import PredictionBatch, block_chunk_size
@@ -24,6 +29,8 @@ from .dflash import COMMON_MODULES
 @register_protocol(
     "dflash2",
     resolve_requires=diagnostic_requirements,
+    resolve_training=resolve_dflash_context_training,
+    optional_options=CONTEXT_OPTIONS,
     runtime_name="dflash",
     training=TrainingRequirements(
         host_inputs=prepare_anchor_capacity,
@@ -46,7 +53,7 @@ from .dflash import COMMON_MODULES
     trains=COMMON_MODULES + ("mtp_fusion", "candidate_selector"),
 )
 @dataclass
-class DFlash2Objective:
+class DFlash2Objective(DFlashContextOptions):
     num_anchors: int = 512
     teacher_metrics: bool = False
     loss_decay_gamma: float | None = None
@@ -74,6 +81,7 @@ class DFlash2Objective:
         return decay_weighting(self.loss_decay_gamma)
 
     def __post_init__(self):
+        super().__post_init__()
         check_options(
             counts={"num_anchors": self.num_anchors},
             positive={"loss_decay_gamma": self.loss_decay_gamma},
@@ -110,18 +118,16 @@ class DFlash2Objective:
     def __call__(self, runtime, batch, *, step, total_steps, **context):
         model = runtime.draft_model
         protocol = model.config.draft.spec_config.protocol
-        blocks = prepare_blocks(
-            model.config.draft,
-            batch,
-            num_anchors=self.num_anchors,
-            sequence_parallel=runtime.sequence_parallel,
+        blocks, layer_inputs, model_options = self.prepare_context(
+            runtime, batch, self.num_anchors
         )
         output = model(
             blocks.input_ids,
             batch["hidden_states"],
-            blocks.layer_inputs,
+            layer_inputs,
             mtp_features=blocks.mtp_features,
             output_logits=False,
+            **model_options,
         )
         scale = self.selector_scale(step, total_steps)
 
