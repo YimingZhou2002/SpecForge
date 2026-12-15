@@ -26,6 +26,7 @@ class LayerInputs:
     position_embeddings: tuple[Tensor, Tensor] | None = None
     attention_layout: AttentionLayout | None = None
     kv_prefix: AttentionKV | None = None
+    context_memory: Tensor | None = None
 
     def __post_init__(self):
         if self.attention is not None:

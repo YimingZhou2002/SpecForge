@@ -13,6 +13,8 @@ from specforge.algorithms.objectives.dflash_context import (
 from specforge.algorithms.objectives.registry import objective_record, resolve_objective
 from specforge.modeling import build_draft_model
 from specforge.modeling.draft.layers.attention.backends.eager import mix_history_weights
+from specforge.modeling.draft.layers.inputs import LayerInputs
+from specforge.modeling.draft.models.context import prepare_context_blocks
 from tests.test_config.draft_fixtures import draft_config
 
 
@@ -89,6 +91,35 @@ def test_context_gather_matches_independent_blocks_and_backpropagates():
     torch.testing.assert_close(result, expected)
     result.square().mean().backward()
     assert model.fusion.fc.weight.grad.abs().sum() > 0
+
+
+def test_layer_context_gathers_distinct_widths_with_one_shared_projection():
+    fusion = torch.nn.Linear(3, 4, bias=False)
+    features = torch.randn(2, 7, 3)
+    embeddings = torch.randn(2, 4, 4)
+    short = torch.tensor([[[1, 2], [0, 2]], [[1, 2], [4, 5]]])
+    long = torch.tensor([[[0, 1, 2], [0, 2, 4]], [[0, 1, 2], [3, 4, 5]]])
+    calls = []
+    hook = fusion.register_forward_hook(lambda *_: calls.append(1))
+    hidden, entries = prepare_context_blocks(
+        fusion,
+        features,
+        [LayerInputs()] * 3,
+        embeddings,
+        num_layers=3,
+        indices=(short, long, short),
+    )
+    hook.remove()
+    assert calls == [1]
+    assert hidden.shape == (4, 2, 4)
+    assert entries[0].target_context is entries[2].target_context
+    for entry, indices in zip(entries, (short, long, short), strict=True):
+        expected = fusion(
+            features[torch.arange(2)[:, None, None], indices].flatten(0, 1)
+        )
+        torch.testing.assert_close(entry.target_context, expected)
+    sum(entry.target_context.square().sum() for entry in entries).backward()
+    assert fusion.weight.grad.abs().sum() > 0
 
 
 def test_projected_cache_matches_direct_selected_context():

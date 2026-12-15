@@ -18,6 +18,16 @@ from specforge.checkpoint.tensors import TensorStore
 from specforge.modeling.draft.hf_config import SpecForgeDraftConfig
 
 from .evaluate import load_draft
+from .layer_trial import (
+    HistoryFeatures,
+    HistoryReader,
+    LAYOUTS,
+    LayerHistory,
+    LayerTrialObjective,
+    MEMORY_LAYER,
+    MEMORY_MODES,
+    PICKS,
+)
 from .prepare_features import capture
 from .qwen4 import load_target
 from .qwen4_data import json_rows
@@ -147,11 +157,23 @@ def produce(args, report):
     target = load_target(args.target, layers, capture_ema=True)
     report.update(train=len(train), validation=len(val), published=0, rank=args.rank)
     policies = {}
-    for arm in args.arms:
-        size, alpha = ARMS[arm]
-        if size:
-            policy = EMAContext(size, size, alpha, 64 if arm == CHUNK_ARM else 0)
-            policies[policy.feature_keys] = policy
+    memory = ()
+    if args.layer_trial:
+        policies.update(
+            {
+                PICKS[mode].feature_keys: PICKS[mode]
+                for arm in args.arms
+                for mode in LAYOUTS[arm]
+                if mode in PICKS
+            }
+        )
+        memory = tuple(mode for mode in MEMORY_MODES if mode in args.arms)
+    else:
+        for arm in args.arms:
+            size, alpha = ARMS[arm]
+            if size:
+                policy = EMAContext(size, size, alpha, 64 if arm == CHUNK_ARM else 0)
+                policies[policy.feature_keys] = policy
     for job in json_rows(args.run / "data" / "schedule.jsonl"):
         sequence = job["sequence"]
         if sequence < args.start_sequence or sequence % args.producers != args.rank:
@@ -164,12 +186,13 @@ def produce(args, report):
         record = capture(
             target,
             row,
-            anchors=16,
+            anchors=args.anchors,
             epoch=job["epoch"],
             chunk_size=args.chunk_size,
             layers=layers,
             block_size=block_size,
             policies=tuple(policies.values()),
+            history=HistoryFeatures(memory, target.device) if memory else None,
         )
         temporary = args.queue / f"{sequence}.tmp"
         torch.save(record, temporary)
@@ -184,7 +207,7 @@ def produce(args, report):
 
 
 def draft_for_training(args):
-    size, alpha = ARMS[args.arm]
+    size, alpha = (0, 0.0) if args.layer_trial else ARMS[args.arm]
     backend = (
         "eager" if alpha or (size and getattr(args, "match_eager", False)) else "sdpa"
     )
@@ -218,7 +241,7 @@ def draft_for_training(args):
         draft,
         attention_backend=backend,
         options={
-            "num_anchors": 16,
+            "num_anchors": args.anchors,
             "use_captured_anchors": True,
             "loss_decay_gamma": 7.0,
             "context_top_k": size,
@@ -227,6 +250,22 @@ def draft_for_training(args):
             "context_chunk_size": 64 if args.arm == CHUNK_ARM else 0,
         },
     )
+    if args.layer_trial:
+        memory = args.arm if args.arm in MEMORY_MODES else None
+        history = LayerHistory(LAYOUTS[args.arm], memory)
+        runtime.objective = LayerTrialObjective(
+            **vars(runtime.objective), history=history
+        )
+        if memory:
+            runtime.history_reader = HistoryReader(
+                draft.config.draft.hidden_size,
+                memory,
+                device=target.device,
+                dtype=torch.float32,
+            )
+            draft.backbone.layers[MEMORY_LAYER].register_forward_hook(
+                runtime.history_reader.inject
+            )
     return runtime, origin
 
 
@@ -240,7 +279,7 @@ def train_arm(args, report):
         lock = args.gpu_lock.open("ab")
         flock(lock, LOCK_EX)
     runtime, origin = draft_for_training(args)
-    settings = ARMS[args.arm]
+    settings = (0, 0.0) if args.layer_trial else ARMS[args.arm]
     batch_size, total_steps = args.batch, args.steps
     params = [p for p in runtime.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(params, lr=5e-6, fused=True)
@@ -372,6 +411,16 @@ def train_arm(args, report):
                         beta=0.9,
                         chunk_size=64 if args.arm == CHUNK_ARM else 0,
                     )
+                if args.layer_trial:
+                    history = runtime.objective.history
+                    recipe["settings"].update(
+                        layer_history=history.modes, history_reader=history.memory
+                    )
+                    if history.memory:
+                        torch.save(
+                            runtime.history_reader.state_dict(),
+                            checkpoint / "history_reader.pt",
+                        )
                 (checkpoint / "dflash_context.json").write_text(
                     json.dumps(recipe) + "\n"
                 )
@@ -401,8 +450,12 @@ def main():
     parser.add_argument("--run", required=True, type=Path)
     parser.add_argument("--target", required=True, type=Path)
     parser.add_argument("--queue", type=Path)
-    parser.add_argument("--arm", choices=ARMS)
-    parser.add_argument("--arms", nargs="+", choices=ARMS, default=DEFAULT_ARMS)
+    parser.add_argument("--arm", choices=(*ARMS, *LAYOUTS))
+    parser.add_argument(
+        "--arms", nargs="+", choices=(*ARMS, *LAYOUTS), default=DEFAULT_ARMS
+    )
+    parser.add_argument("--layer-trial", action="store_true")
+    parser.add_argument("--anchors", type=int, default=16)
     parser.add_argument("--match-eager", action="store_true")
     parser.add_argument("--capture-after", type=Path)
     parser.add_argument("--start-sequence", type=int, default=0)

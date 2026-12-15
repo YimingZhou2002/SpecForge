@@ -18,6 +18,7 @@ from specforge.modeling.draft.hf_config import SpecForgeDraftConfig
 from .data import sha256
 from .decode import decode
 from .evaluate import load_draft, make_policy
+from .layer_trial import PICKS
 from .qwen4 import load_target
 from .qwen4_full import execute, log, wait_for_report
 from .report import experiment_report
@@ -90,25 +91,34 @@ def worker(args, arm, shard, shards, report, directory, templates, limits):
     sys.path.insert(0, str(directory))
     from eval import dataset2metric
 
-    checkpoint = args.source / "models" / arm / "step-02048"
+    checkpoint = args.source / "models" / arm / f"step-{args.steps:05d}"
     settings = read_json(checkpoint / "dflash_context.json")["settings"]
     policy = make_policy(
         argparse.Namespace(top_k=None, window=None, alpha=None), settings
     )
     config = SpecForgeDraftConfig.from_json_file(checkpoint / "config.json")
     layers = config.draft.spec_config.target_features.target_layer_ids
-    target = load_target(args.target, layers, capture_ema=policy is not None)
+    target = load_target(
+        args.target,
+        layers,
+        capture_ema=policy is not None
+        or any(mode in PICKS for mode in settings.get("layer_history", ())),
+    )
     draft = load_draft(checkpoint, target, "eager" if policy and policy.alpha else "sdpa")
     tokenizer = AutoTokenizer.from_pretrained(args.target, local_files_only=True)
     eos = target.generation_config.eos_token_id
     eos = set(eos if isinstance(eos, list) else (eos,))
     output = args.run / "results" / f"{arm}-{shard}"
     output.mkdir(parents=True, exist_ok=True)
-    names = (*RAG_TASKS, *(name for name in templates if name not in RAG_TASKS))
+    names = args.tasks or (
+        *RAG_TASKS,
+        *(name for name in templates if name not in RAG_TASKS),
+    )
     report.update(checkpoint=str(checkpoint), tasks={}, verification="block")
     with ZipFile(args.run / "sources" / "data.zip") as archive:
         for task in names:
             samples = list(task_rows(archive, task))[shard::shards]
+            samples = samples[: args.limit_per_task]
             task_eos = (
                 {tokenizer.eos_token_id, tokenizer.encode("\n", add_special_tokens=False)[-1]}
                 if task == "samsum" else eos
@@ -204,6 +214,9 @@ def main():
     parser.add_argument("--target", required=True, type=Path)
     parser.add_argument("--gpus", nargs="+", default=("0", "2", "3", "4", "5", "6"))
     parser.add_argument("--worker", nargs=3)
+    parser.add_argument("--steps", type=int, default=2048)
+    parser.add_argument("--tasks", nargs="+")
+    parser.add_argument("--limit-per-task", type=int)
     args = parser.parse_args()
     stage = "full" if args.worker is None else f"{args.worker[0]}-{args.worker[1]}"
     with experiment_report(args.run / "reports" / f"{stage}.json", "qwen38_longbench") as report:

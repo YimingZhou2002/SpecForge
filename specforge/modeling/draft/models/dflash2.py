@@ -84,7 +84,7 @@ class DFlash2DraftModel(DraftPreTrainedModel):
         *,
         mtp_features: Tensor | None = None,
         output_logits: bool = True,
-        context_indices: Tensor | None = None,
+        context_indices: Tensor | Sequence[Tensor] | None = None,
     ) -> DFlash2Output:
         if input_ids.ndim != 2:
             raise ValueError("input_ids must be [batch, draft_sequence]")

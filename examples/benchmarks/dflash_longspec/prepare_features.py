@@ -34,6 +34,7 @@ def capture(
     layers=LAYERS,
     block_size=BLOCK_SIZE,
     policies=POLICIES,
+    history=None,
 ):
     prompt, response = row["prompt_ids"], row["response_ids"]
     if not prompt or len(response) < block_size:
@@ -50,9 +51,14 @@ def capture(
     ema = target_attention_ema(target, layers)
     chunks = []
     selections = {key: [] for policy in policies for key in policy.feature_keys}
+    if history is not None:
+        selections.update({key: [] for key in history.modes})
     next_anchor = 0
-    for start in range(0, stop, chunk_size):
-        end = min(start + chunk_size, stop)
+    ends = set(range(chunk_size, stop, chunk_size)) | {stop}
+    if history is not None:
+        ends.update(positions)
+    start = 0
+    for end in sorted(ends):
         capture_opts = (
             {"capture_attention": end > len(prompt) - 128}
             if target.config.model_type in HYBRID_QWEN_TYPES
@@ -66,6 +72,8 @@ def capture(
             **capture_opts,
         )
         chunks.append(target_features(output, layers)[0].cpu())
+        if history is not None:
+            history.update(cache, start, end)
         cursor = max(start, len(prompt) - 128)
         while cursor < end:
             boundary = min(end, positions[next_anchor])
@@ -82,9 +90,13 @@ def capture(
                     selections[scores_key].append(
                         F.pad(scores[selected].cpu(), (0, pad))
                     )
+                if history is not None:
+                    for key in history.modes:
+                        selections[key].append(history.read(cache, key).cpu())
                 next_anchor += 1
             cursor = boundary
         del output
+        start = end
     if next_anchor != len(positions):
         raise RuntimeError("the capture missed a supervised anchor")
     # Rows at and after the final anchor provide labels only.

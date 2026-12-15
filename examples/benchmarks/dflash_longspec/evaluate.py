@@ -18,6 +18,7 @@ from specforge.modeling.draft.hf_config import SpecForgeDraftConfig
 
 from .data import load_frozen_requests, load_longspec_requests
 from .decode import decode, greedy_reference
+from .layer_trial import HistoryReader, LayerHistory, MEMORY_LAYER
 from .qwen4 import load_target
 from .report import experiment_report
 
@@ -40,6 +41,34 @@ def load_draft(checkpoint, target, backend, *, trainable_dtype=None):
     draft.load_state_dict({key: store.read(key) for key in store.metadata}, strict=True)
     draft.embed_tokens.load_target_weight(target.get_input_embeddings().weight)
     draft.lm_head.load_target_weight(target.get_output_embeddings().weight)
+    settings = checkpoint / "dflash_context.json"
+    settings = (
+        json.loads(settings.read_text()).get("settings", {})
+        if settings.is_file()
+        else {}
+    )
+    if "layer_history" in settings:
+        history = LayerHistory(
+            tuple(settings["layer_history"]), settings.get("history_reader")
+        )
+        draft.trial_history = history
+        if history.memory:
+            reader = HistoryReader(
+                config.draft.hidden_size,
+                history.memory,
+                device=target.device,
+                dtype=target.lm_head.weight.dtype,
+            )
+            reader.load_state_dict(
+                torch.load(
+                    checkpoint / "history_reader.pt",
+                    map_location="cpu",
+                    weights_only=True,
+                )
+            )
+            draft.backbone.layers[MEMORY_LAYER].register_forward_hook(
+                reader.eval().inject
+            )
     return draft.eval()
 
 
@@ -213,7 +242,13 @@ def main():
         config = SpecForgeDraftConfig.from_json_file(args.checkpoint / "config.json")
         layers = config.draft.spec_config.target_features.target_layer_ids
         target = load_target(
-            args.target, layers, capture_ema=policy is not None,
+            args.target,
+            layers,
+            capture_ema=policy is not None
+            or any(
+                mode in ("E2", "P2")
+                for mode in recipe.get("settings", {}).get("layer_history", ())
+            ),
             max_gpu_weight_gib=args.target_weight_gib,
         )
         draft = load_draft(
@@ -270,6 +305,7 @@ def main():
             ),
             ema_layers=list(target.ema_layers) if policy and hybrid else None,
             documents=0,
+            context_settings=recipe.get("settings", {}),
         )
         rows = []
         with samples_path.open("w", encoding="utf-8") as stream:

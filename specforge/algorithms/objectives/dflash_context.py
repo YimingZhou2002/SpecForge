@@ -30,6 +30,7 @@ class EMAContext:
     window: int
     alpha: float = 0.0
     chunk_size: int = 0
+    page_sum: bool = False
 
     def __post_init__(self):
         if any(
@@ -44,6 +45,8 @@ class EMAContext:
             or (self.chunk_size and self.top_k % self.chunk_size)
         ):
             raise ValueError("EMA chunk size must divide the older-token budget")
+        if self.page_sum and not self.chunk_size:
+            raise ValueError("page_sum requires chunk selection")
 
     @property
     def budget(self):
@@ -54,6 +57,8 @@ class EMAContext:
         prefix = f"ema_{self.top_k}_{self.window}"
         if self.chunk_size:
             prefix += f"_chunk{self.chunk_size}"
+        if self.page_sum:
+            prefix += "_sum"
         return f"{prefix}_positions", f"{prefix}_scores"
 
     def select(self, scores: Tensor) -> Tensor:
@@ -67,7 +72,10 @@ class EMAContext:
         if self.chunk_size:
             size = self.chunk_size
             complete = boundary // size
-            chunks = scores[: complete * size].view(complete, size).amax(dim=1)
+            block_scores = scores[: complete * size].view(complete, size)
+            chunks = (
+                block_scores.sum(dim=1) if self.page_sum else block_scores.amax(dim=1)
+            )
             ids = chunks.argsort(descending=True, stable=True)[: self.top_k // size]
             older = (
                 ids.sort().values[:, None] * size

@@ -13,6 +13,7 @@ from specforge.modeling.draft.layers.attention.kv import AttentionKV
 from specforge.modeling.draft.models.dflash2 import DFlash2DraftModel
 
 from .qwen4 import HYBRID_QWEN_TYPES
+from .layer_trial import HistoryFeatures, MEMORY_LAYER, PICKS, layer_entry
 from .target_ema import target_attention_ema, target_features
 
 
@@ -206,7 +207,26 @@ def decode(
         raise ValueError("Shared prefill must match the prompt and precede the EMA warmup")
     cache = DynamicCache(config=target.config) if prefix is None else prefix.fork()
     draft_cache = DraftContextCache(draft, prompt.shape[1] + limit + block_size)
-    ema = target_attention_ema(target, layers) if policy is not None else None
+    trial = getattr(draft, "trial_history", None)
+    if trial is not None and (
+        policy is not None or verification != "block" or tap is not None
+    ):
+        raise ValueError(
+            "layer history trials require block verification and use their persisted policy"
+        )
+    history = (
+        HistoryFeatures((trial.memory,), target.device)
+        if trial and trial.memory
+        else None
+    )
+    if history is not None and prefix_length:
+        for start in range(0, prefix_length, chunk_size):
+            history.update(cache, start, min(start + chunk_size, prefix_length))
+    ema = (
+        target_attention_ema(target, layers)
+        if policy is not None or (trial and trial.uses_ema)
+        else None
+    )
     chunks = [] if prefix is None else list(prefix.features)
     target_prefill = signal_prefill = 0.0
     device = prompt.device
@@ -229,6 +249,10 @@ def decode(
         )
         chunks.append(target_features(output, layers))
         target_prefill += now(device) - started
+        if history is not None:
+            started = now(device)
+            history.update(cache, start, start + chunk.shape[1])
+            signal_prefill += now(device) - started
         if ema is not None:
             started = now(device)
             ema.commit(
@@ -255,7 +279,10 @@ def decode(
     while len(tokens) < limit and tokens[-1] not in eos:
         started = now(device)
         selected = prior = None
-        if ema is not None:
+        if trial is not None:
+            scores = ema.prefix_scores() if ema is not None else None
+            positions = trial.decode_indices(length, device, scores)
+        elif ema is not None:
             scores = ema.prefix_scores()
             selected = policy.select(scores)
             if policy.alpha:
@@ -269,12 +296,39 @@ def decode(
         queries = torch.arange(length, length + block_size, device=device)[None]
         ids = torch.full_like(queries, config.target_features.mask_token_id)
         ids[:, :1] = anchor
-        entries = draft_cache.layer_inputs(
-            queries,
-            selected,
-            scores=prior,
-            alpha=0.0 if policy is None else policy.alpha,
-        )
+        if trial is None:
+            entries = draft_cache.layer_inputs(
+                queries,
+                selected,
+                scores=prior,
+                alpha=0.0 if policy is None else policy.alpha,
+            )
+        else:
+            entries = []
+            for mode, storage in zip(trial.modes, draft_cache.storage, strict=True):
+                index = positions[mode]
+                entry = layer_entry(
+                    draft.config.draft,
+                    mode,
+                    index[None],
+                    queries,
+                    torch.ones(1, dtype=torch.bool, device=device),
+                )
+                if mode in PICKS:
+                    kv = AttentionKV(
+                        *(x.index_select(2, index) for x in (storage.key, storage.value))
+                    )
+                else:
+                    start = trial.window_start(mode, length)
+                    kv = AttentionKV(
+                        storage.key[:, :, start:length], storage.value[:, :, start:length]
+                    )
+                entries.append(replace(entry, kv_prefix=kv, position_ids=queries))
+            if history is not None:
+                entries[MEMORY_LAYER] = replace(
+                    entries[MEMORY_LAYER],
+                    context_memory=history.read(cache, trial.memory)[None],
+                )
         hidden = draft.backbone(draft.embed_tokens(ids), entries)
         ids[:, 1:] = propose(draft, hidden[:, 1:], anchor)
         draft_ms = (now(device) - started) * 1000
@@ -332,6 +386,8 @@ def decode(
             cache.crop(committed - block_size)
         if ema is not None:
             ema.commit(output, length, committed, tap=tap)
+        if history is not None:
+            history.update(cache, length, length + committed)
         anchor = posterior[:, accepted : accepted + 1]
         length += committed
         context = target_features(output, layers)[:, :committed].contiguous()
