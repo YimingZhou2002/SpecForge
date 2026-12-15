@@ -15,7 +15,7 @@ class DenseMask:
     visibility: Tensor
     empty_rows: Tensor
     history_prior: Tensor | None = None
-    history_mix: float = 0.0
+    history_mix: float | Tensor = 0.0
 
 
 class DenseAttentionBackend(AttentionBackend):

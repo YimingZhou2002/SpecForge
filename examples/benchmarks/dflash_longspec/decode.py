@@ -1,7 +1,8 @@
 """Single-request HF reference decoding with the canonical DFlash draft."""
 
 import hashlib
-from dataclasses import replace
+from copy import copy
+from dataclasses import dataclass, replace
 from time import perf_counter
 
 import torch
@@ -114,6 +115,61 @@ def verify_serial(target, ids, cache, layers, ema, length):
             return index, anchor, torch.cat(features, dim=1)
 
 
+@dataclass
+class PrefilledPrefix:
+    ids: torch.Tensor
+    cache: DynamicCache
+    features: tuple
+    seconds: float
+    chunk_size: int
+
+    def fork(self):
+        # Dynamic dense attention appends via concatenation. Qwen recurrent
+        # layers update their state and length in place, so clone those.
+        branch = copy(self.cache)
+        branch.layers = []
+        for layer in self.cache.layers:
+            entry = copy(layer)
+            if hasattr(layer, "recurrent_states"):
+                entry.recurrent_states = {
+                    k: v.clone() if v is not None else None
+                    for k, v in layer.recurrent_states.items()
+                }
+                entry.conv_states = {
+                    k: v.clone() if v is not None else None
+                    for k, v in layer.conv_states.items()
+                }
+                entry.cumulative_length_linear = layer.cumulative_length_linear.clone()
+            branch.layers.append(entry)
+        return branch
+
+
+@torch.inference_mode()
+def prefill_shared_prefix(target, draft, ids, *, chunk_size=512, previous=None):
+    if target.config.model_type != "qwen3_5_text" or not ids.shape[1] or ids.shape[1] % chunk_size:
+        raise ValueError("Shared prefill requires an aligned, nonempty Qwen3.8 prefix")
+    layers = draft.config.draft.spec_config.target_features.target_layer_ids
+    start = 0 if previous is None else previous.ids.shape[1]
+    if previous is not None and (
+        previous.chunk_size != chunk_size or start > ids.shape[1]
+        or not torch.equal(previous.ids, ids[:, :start])
+    ):
+        raise ValueError("New prefill must extend the previously prepared prefix")
+    if start == ids.shape[1]:
+        return previous
+    cache = DynamicCache(config=target.config) if previous is None else previous.fork()
+    features = [] if previous is None else list(previous.features)
+    previous_seconds = 0.0 if previous is None else previous.seconds
+    started = now(ids.device)
+    for chunk in ids[:, start:].split(chunk_size, dim=1):
+        result = target.model(
+            chunk, past_key_values=cache, use_cache=True,
+            output_hidden_states=True, capture_attention=False,
+        )
+        features.append(target_features(result, layers))
+    return PrefilledPrefix(ids, cache, tuple(features), previous_seconds + now(ids.device) - started, chunk_size)
+
+
 @torch.inference_mode()
 def decode(
     target,
@@ -127,6 +183,7 @@ def decode(
     chunk_size=512,
     audit_logits=False,
     verification="block",
+    prefix=None,
 ):
     config = draft.config.draft.spec_config
     protocol = config.protocol
@@ -140,15 +197,22 @@ def decode(
         raise ValueError("CUTLASS capture requires EMA and 16-token verification")
     if audit_logits and verification != "block":
         raise ValueError("logit auditing requires block verification")
-    cache = DynamicCache(config=target.config)
+    prefix_length = 0 if prefix is None else prefix.ids.shape[1]
+    if prefix is not None and (
+        prefix.chunk_size != chunk_size
+        or prefix_length > prompt.shape[1] - 128
+        or not torch.equal(prefix.ids, prompt[:, :prefix_length])
+    ):
+        raise ValueError("Shared prefill must match the prompt and precede the EMA warmup")
+    cache = DynamicCache(config=target.config) if prefix is None else prefix.fork()
     draft_cache = DraftContextCache(draft, prompt.shape[1] + limit + block_size)
     ema = target_attention_ema(target, layers) if policy is not None else None
-    chunks = []
+    chunks = [] if prefix is None else list(prefix.features)
     target_prefill = signal_prefill = 0.0
     device = prompt.device
     length = prompt.shape[1]
     hybrid = target.config.model_type in HYBRID_QWEN_TYPES
-    for start in range(0, length, chunk_size):
+    for start in range(prefix_length, length, chunk_size):
         chunk = prompt[:, start : start + chunk_size]
         started = now(device)
         capture_opts = (

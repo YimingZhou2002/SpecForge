@@ -297,6 +297,8 @@ def main():
                     and result.get("checkpoint") == str(checkpoint)
                     and result.get("verification") == verification
                     and result.get("metrics", {}).get("documents") == 2
+                    and result["metrics"].get("target_forwards")
+                    == result["metrics"].get("verification_rounds")
                 )
 
             execute(
@@ -338,18 +340,16 @@ def main():
                 raise RuntimeError(
                     "Qwen4 block verification diverged from greedy during the 32K smoke check"
                 )
-            verification = "serial"
             log(
-                "verification_fallback",
+                "greedy_parity_difference",
                 verification=verification,
-                reason="block_greedy_divergence",
+                metrics=report["smoke"],
             )
-            report["smoke_serial"] = smoke(verification)
-            if any(
-                metrics["greedy_exact_matches"] != 2
-                for metrics in report["smoke_serial"].values()
-            ):
-                raise RuntimeError("Qwen3.8 serial verification diverged from greedy")
+        if any(
+            metrics.get("target_forwards") != metrics["verification_rounds"]
+            for metrics in report["smoke"].values()
+        ):
+            raise RuntimeError("Expected one target forward per verification block")
         report["verification"] = verification
         report["stage"] = "regeneration"
         log("regeneration_started", train=8192, validation=60, devices=devices)

@@ -30,7 +30,7 @@ def eager_attention(
     return_lse: bool = False,
     empty_rows: Tensor | None = None,
     history_prior: Tensor | None = None,
-    history_mix: float = 0.0,
+    history_mix: float | Tensor = 0.0,
 ) -> Tensor | tuple[Tensor, Tensor]:
     """Return [batch, query_heads, query_length, value_dim].
 
@@ -123,6 +123,16 @@ def mix_history_weights(weights, visibility, prior, alpha):
     width = prior.shape[-1]
     history, block = weights.split((width, weights.shape[-1] - width), dim=-1)
     prior = prior.float()[:, None, None, :].masked_fill(~visibility[..., :width], 0)
+    if isinstance(alpha, Tensor):
+        # Redistribute only the mass removed from history, toward the
+        # distance-weighted prior. Constant alpha reduces to the scalar mix.
+        prior = prior * alpha
+        total = prior.sum(dim=-1, keepdim=True)
+        removed = alpha * history
+        mixed = history - removed + removed.sum(dim=-1, keepdim=True) * (
+            prior / total.clamp_min(1e-30)
+        )
+        return torch.cat((torch.where(total > 0, mixed, history), block), dim=-1)
     total = prior.sum(dim=-1, keepdim=True)
     mixed = (1 - alpha) * history + alpha * history.sum(dim=-1, keepdim=True) * (
         prior / total.clamp_min(1e-30)

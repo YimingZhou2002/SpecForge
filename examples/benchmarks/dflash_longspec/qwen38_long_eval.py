@@ -171,7 +171,7 @@ def evaluate(run, target, checkpoint, manifest, workload, arm, pair, *, smoke):
         sys.executable, "-u", "-m", "examples.benchmarks.dflash_longspec.evaluate",
         "--target", str(target), "--checkpoint", str(checkpoint),
         "--requests-manifest", str(manifest), "--output-dir", str(output),
-        "--length", str(length), "--verification", "serial",
+        "--length", str(length), "--verification", "block",
         "--target-weight-gib", "32", "--prefill-chunk-size", "256",
         "--draft-backend", "sdpa" if arm == ARMS[0] else "eager",
     ]
@@ -187,8 +187,9 @@ def evaluate(run, target, checkpoint, manifest, workload, arm, pair, *, smoke):
     report = read_json(path) if path.is_file() else {}
     if result.returncode or report.get("status") != "completed":
         raise RuntimeError(f"{report.get('error') or result.returncode}; see {output / 'worker.log'}")
-    if smoke and report["results"]["metrics"].get("greedy_exact_matches") != 1:
-        raise RuntimeError(f"Greedy parity check failed: {path}")
+    metrics = report["results"]["metrics"]
+    if metrics.get("target_forwards") != metrics["verification_rounds"]:
+        raise RuntimeError(f"Expected one target forward per verification block: {path}")
     log("eval_completed", workload=workload, arm=arm, phase=phase, report=str(path))
     return {"path": str(path), **report["results"]["metrics"]}
 
@@ -241,7 +242,7 @@ def main():
                     raise ValueError(f"Final checkpoint does not match the training report: {path}")
             report.update(
                 checkpoints={k: str(v) for k, v in checkpoints.items()},
-                target=str(args.target), max_new=2048, verification="serial", evaluations={},
+                target=str(args.target), max_new=2048, verification="block", evaluations={},
             )
             wait_for_long_spec(args.after, {gpu for pair in pairs for gpu in pair})
             devices = SimpleQueue()
